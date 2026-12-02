@@ -1,0 +1,18 @@
+# Local development environment variables for apps/api
+FIREBASE_PROJECT_ID=REPLACE_FIREBASE_PROJECT_ID
+ENVIRONMENT=dev
+# Optional: only if Expo push security ("enhanced security") is enabled.
+# EXPO_ACCESS_TOKEN=
+# Optional: Ed25519 private JWK that signs offline tickets (C3). Without it no
+# ticket is signed. Make one with `npm run ticket-keys:gen` (repo root).
+# TICKET_SIGNING_KEY='{"kty":"OKP","crv":"Ed25519","d":"…","x":"…","kid":"…"}'
+# Optional: extra public JWK set still accepted during a key rotation.
+# TICKET_PUBLIC_KEYS='{"keys":[]}'
+# Step 4 Razorpay (test mode). All three are secrets on deployed Workers
+# (`wrangler secret put`); without them payment routes answer 500.
+# RAZORPAY_KEY_ID=rzp_test_…
+# RAZORPAY_KEY_SECRET=
+# RAZORPAY_WEBHOOK_SECRET=
+# Step 5 demo tools (scripts/demo): public JWK set of the demo key
+# (`npm run demo:gen-key` writes it). Honoured only in demo / dev / local.
+# DEMO_JWKS='{"keys":[…]}'

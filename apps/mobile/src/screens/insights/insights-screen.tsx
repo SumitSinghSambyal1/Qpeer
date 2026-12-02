@@ -1,0 +1,352 @@
+import type {
+  AnalyticsResponse,
+  BusinessView,
+  EarningsResponse,
+  Insight,
+  InsightsRangeDays,
+} from "@qpeer/shared";
+import { useRouter } from "expo-router";
+import { type ReactNode, useEffect } from "react";
+import { StyleSheet, View } from "react-native";
+
+import { ThemedText } from "@/components/themed-text";
+import {
+  Button,
+  ChoiceChips,
+  EmptyState,
+  ErrorState,
+  type IconName,
+  InfoRow,
+  LoadingState,
+  NoteRow,
+  Screen,
+  Segmented,
+} from "@/components/ui";
+import { Radius, Spacing } from "@/constants/theme";
+import { useTheme } from "@/hooks/use-theme";
+import { useAnalytics, useEarnings, useMyBusinesses } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
+import { kpis, pctText, periodText } from "@/lib/insights-format";
+import { useOffline } from "@/lib/network";
+import { formatAge } from "@/lib/queue-format";
+import { readStored, useStored, writeStored } from "@/lib/storage";
+import {
+  InsightSection,
+  PeakStrip,
+  TrendCharts,
+  UnitText,
+} from "@/screens/insights/charts";
+import { EarningsSection } from "@/screens/insights/earnings-section";
+
+/** Saved Insights answers kept on the phone (newest first). */
+const MAX_SAVED = 6;
+
+const KIND_ICON: Record<Insight["kind"], IconName> = {
+  busiest: "schedule",
+  waits: "hourglass_top",
+  no_shows: "person_off",
+  volume: "groups",
+};
+
+async function saveInsights(
+  key: string,
+  analytics: AnalyticsResponse,
+  earnings: EarningsResponse | null,
+) {
+  const all = { ...((await readStored("insightsCache")) ?? {}) };
+  all[key] = { analytics, earnings, savedAt: Date.now() };
+  const keep = Object.entries(all)
+    .sort((a, b) => b[1].savedAt - a[1].savedAt)
+    .slice(0, MAX_SAVED);
+  await writeStored("insightsCache", Object.fromEntries(keep));
+}
+
+/**
+ * The hero numbers: each a soft tile with the number big and its unit
+ * small ("12 min", "8 %"), and the change since the period before in
+ * words (colour never carries it alone).
+ */
+function KpiGrid({ data }: { data: AnalyticsResponse }) {
+  const theme = useTheme();
+  return (
+    <View style={styles.grid}>
+      {kpis(data.totals, data.previous, data.rangeDays).map((k) => (
+        <View
+          key={k.key}
+          style={[styles.tile, { backgroundColor: theme.surfaceLow }]}
+          accessible
+          accessibilityLabel={`${k.label}: ${k.value}${k.delta ? `, ${k.delta.text}` : ""}`}
+        >
+          <ThemedText type="small" themeColor="muted">
+            {k.label}
+          </ThemedText>
+          <UnitText value={k.value} />
+          {k.delta ? (
+            <ThemedText
+              type="small"
+              themeColor={k.delta.tone === "bad" ? "onSurface" : "muted"}
+            >
+              {k.delta.text}
+            </ThemedText>
+          ) : null}
+        </View>
+      ))}
+    </View>
+  );
+}
+
+function InsightRows({ insights }: { insights: Insight[] }) {
+  if (insights.length === 0) {
+    return (
+      <ThemedText type="body" themeColor="muted">
+        No clear patterns yet. Tips appear here once there are enough visits to
+        be sure.
+      </ThemedText>
+    );
+  }
+  return (
+    <View style={styles.list}>
+      {insights.map((i) => (
+        <NoteRow
+          key={i.kind}
+          icon={KIND_ICON[i.kind]}
+          title={<ThemedText type="body">{i.text}</ThemedText>}
+          tone="surfaceLow"
+        />
+      ))}
+    </View>
+  );
+}
+
+function Counts({ data }: { data: AnalyticsResponse }) {
+  const t = data.totals;
+  return (
+    <InsightSection title="Who came and who didn't">
+      <View>
+        <InfoRow label="Joined" value={String(t.joins)} />
+        {/* The tile shows the rate; this is the count. */}
+        <InfoRow label="Didn't come" value={String(t.noShows)} />
+        <InfoRow label="Left the line" value={String(t.left)} />
+        <InfoRow label="Cancelled (paid)" value={String(t.cancelled)} />
+        <InfoRow label="Gave up waiting" value={pctText(t.abandonmentPct)} />
+      </View>
+      <ThemedText type="small" themeColor="muted">
+        "Gave up" counts people who left or cancelled out of everyone who
+        joined. Percentages and averages show once there are 20 visits.
+      </ThemedText>
+    </InsightSection>
+  );
+}
+
+/**
+ * Business mode → Insights (Step 5, INS-01…08; guide §4.5, "clear money"):
+ * period and queue, the hero numbers, plain sentences on what stands out,
+ * daily trends, busy hours and (owners) earnings. Pull to refresh; opens
+ * offline with the last view seen for the same choice.
+ */
+export function InsightsScreen() {
+  const router = useRouter();
+  const { user } = useAuth();
+  const offline = useOffline();
+  const list = useMyBusinesses();
+  const prefs = useStored("insightsPrefs");
+  const cache = useStored("insightsCache");
+
+  const businesses: BusinessView[] = list.data?.items ?? [];
+  const business =
+    businesses.find((b) => b.id === prefs.value?.businessId) ??
+    businesses[0] ??
+    null;
+  const range: InsightsRangeDays = prefs.value?.range ?? 7;
+  const queues = business?.queues ?? [];
+  const queueId = queues.find((q) => q.id === prefs.value?.queueId)?.id ?? null;
+  const isOwner = business?.myRole === "owner";
+  const setPrefs = (
+    p: Partial<{
+      businessId: string;
+      range: InsightsRangeDays;
+      queueId: string | null;
+    }>,
+  ) =>
+    prefs.set({
+      businessId: business?.id ?? null,
+      range,
+      queueId,
+      ...p,
+    });
+
+  const analytics = useAnalytics(business?.id ?? null, range, queueId);
+  const earnings = useEarnings(business?.id ?? null, range, isOwner);
+  const cacheKey = `${user?.uid ?? ""}|${business?.id ?? ""}|${range}|${queueId ?? "all"}`;
+  const saved = cache.value?.[cacheKey];
+
+  const freshAnalytics = analytics.data;
+  const freshEarnings = earnings.data?.pages[0] ?? null;
+  useEffect(() => {
+    if (freshAnalytics)
+      void saveInsights(cacheKey, freshAnalytics, freshEarnings);
+  }, [cacheKey, freshAnalytics, freshEarnings]);
+
+  const data = freshAnalytics ?? saved?.analytics ?? null;
+  const usingSaved = !freshAnalytics && !!saved;
+  const earningPages =
+    earnings.data?.pages ?? (saved?.earnings ? [saved.earnings] : null);
+
+  const refresh = () => {
+    void list.refetch();
+    void analytics.refetch();
+    if (isOwner) void earnings.refetch();
+  };
+
+  let body: ReactNode;
+  if (list.isPending) {
+    body = offline ? (
+      <EmptyState
+        icon="cloud_off"
+        title="Insights need internet"
+        message="They show as soon as you're online."
+      />
+    ) : (
+      <LoadingState label="Loading your businesses…" />
+    );
+  } else if (list.isError) {
+    body = (
+      <ErrorState
+        title="Could not load your businesses"
+        error={list.error}
+        onRetry={() => list.refetch()}
+        retrying={list.isFetching}
+      />
+    );
+  } else if (!business) {
+    body = (
+      <EmptyState
+        icon="storefront"
+        title="No business yet"
+        message="Create a business and a queue. Busy hours, waits and earnings show here after your first day."
+        action={
+          <Button
+            title="Create a business"
+            icon="add"
+            onPress={() => router.push("/business/new")}
+          />
+        }
+      />
+    );
+  } else if (!data) {
+    body = analytics.isPending ? (
+      offline ? (
+        <EmptyState
+          icon="cloud_off"
+          title="Insights need internet"
+          message="They show as soon as you're online."
+        />
+      ) : (
+        <LoadingState label="Working out your insights…" />
+      )
+    ) : (
+      <ErrorState
+        title="Could not load insights"
+        error={analytics.error}
+        onRetry={() => analytics.refetch()}
+        retrying={analytics.isFetching}
+      />
+    );
+  } else if (!data.hasData) {
+    // INS-08
+    body = (
+      <EmptyState
+        icon="insights"
+        title="Insights appear after your first day of queues"
+        message="Open a queue and serve a few people. Busy hours, average waits and who didn't come show here the next day."
+      />
+    );
+  } else {
+    body = (
+      <>
+        {usingSaved && saved ? (
+          <ThemedText type="small" themeColor="muted">
+            {`Saved ${formatAge(saved.savedAt)}. Pull down to refresh when you're online.`}
+          </ThemedText>
+        ) : null}
+        <KpiGrid data={data} />
+        {/* Explains the tiles' changes, right under them. */}
+        <ThemedText type="small" themeColor="muted">
+          {`Changes compare with ${periodText(data.rangeDays)}, up to the same time of day.`}
+        </ThemedText>
+        <InsightSection title="What stands out">
+          <InsightRows insights={data.insights} />
+        </InsightSection>
+        <TrendCharts days={data.days} />
+        <PeakStrip peak={data.peak} />
+        <Counts data={data} />
+      </>
+    );
+  }
+
+  return (
+    <Screen
+      bottomInset={false}
+      refreshing={analytics.isRefetching || earnings.isRefetching}
+      onRefresh={refresh}
+    >
+      {businesses.length > 1 ? (
+        <ChoiceChips
+          label="Business"
+          options={businesses.map((b) => ({ value: b.id, label: b.name }))}
+          value={business?.id ?? null}
+          onChange={(id) => setPrefs({ businessId: id, queueId: null })}
+        />
+      ) : null}
+      {business ? (
+        <Segmented
+          accessibilityLabel="Period"
+          options={[
+            { value: "7", label: "Last 7 days" },
+            { value: "28", label: "Last 28 days" },
+          ]}
+          value={String(range) as "7" | "28"}
+          onChange={(v) => setPrefs({ range: v === "28" ? 28 : 7 })}
+        />
+      ) : null}
+      {queues.length > 1 ? (
+        <ChoiceChips
+          label="Queue"
+          options={[
+            { value: "all", label: "All queues" },
+            ...queues.map((q) => ({ value: q.id, label: q.name })),
+          ]}
+          value={queueId ?? "all"}
+          onChange={(v) => setPrefs({ queueId: v === "all" ? null : v })}
+        />
+      ) : null}
+      {body}
+      {business && isOwner && data?.hasData !== false ? (
+        <EarningsSection
+          businessId={business.id}
+          range={range}
+          pages={earningPages}
+          isPending={earnings.isPending}
+          error={earnings.error}
+          onRetry={() => earnings.refetch()}
+          retrying={earnings.isFetching}
+          hasNextPage={earnings.hasNextPage}
+          fetchingNext={earnings.isFetchingNextPage}
+          onMore={() => void earnings.fetchNextPage()}
+        />
+      ) : null}
+    </Screen>
+  );
+}
+
+const styles = StyleSheet.create({
+  grid: { flexDirection: "row", flexWrap: "wrap", gap: Spacing.two },
+  tile: {
+    flexGrow: 1,
+    flexBasis: "45%",
+    borderRadius: Radius.panel,
+    padding: Spacing.three,
+    gap: Spacing.half,
+  },
+  list: { gap: Spacing.two },
+});
